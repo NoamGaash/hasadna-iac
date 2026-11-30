@@ -1,13 +1,111 @@
-# stride-lite: the Stride API rebuilt on ClickHouse (https://github.com/NoamGaash/stride-lite).
-# The server is bootstrapped from that repo by scripts/bootstrap-node.sh, run once over SSH:
+# stride-lite's database: ClickHouse, alone, on the internal network
+# (https://github.com/NoamGaash/stride-lite). Everything else - the API, the
+# schema migrations and the ingest jobs - runs in the cluster from the image that
+# repository publishes, in hasadna-k8s apps/openbus, the way open-bus-stride-api
+# runs against hasadna-stride-db.
 #
-#   ssh stride-lite 'curl -fsSL https://raw.githubusercontent.com/NoamGaash/stride-lite/main/scripts/bootstrap-node.sh |
-#     DATA_DEVICE=/dev/sdb BACKUP_URL=s3://stride-lite-backup-621816331709/full/ \
-#     BACKUP_PUBLISH=s3://openbus-clickhouse-backup/full/ \
-#     AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... bash'
-#
-# DATA_DEVICE is the 400 GB disk: check its name with `lsblk` first. The key is in Vault
-# under Projects/OBus/stride-lite.
+# Nothing here is fetched from that repository. This file installs a pinned
+# ClickHouse from its official apt repository and writes its configuration, so a
+# change to the server is a change to this file.
+
+locals {
+  stride_lite_lan_ip             = "172.16.0.17"
+  stride_lite_lan_cidr           = "172.16.0.0/16"
+  stride_lite_clickhouse_version = "26.10.3.7"
+  # The 400 GB disk. Kamatera attaches the second disk as /dev/sdb; the
+  # provisioner refuses to format anything that already holds a filesystem.
+  stride_lite_data_device = "/dev/sdb"
+
+  stride_lite_clickhouse_config = <<-EOF
+    <clickhouse>
+        <listen_host>127.0.0.1</listen_host>
+        <listen_host>${local.stride_lite_lan_ip}</listen_host>
+        <logger><level>warning</level></logger>
+        <!-- The mark cache counts against the server's memory; its default is 5 GiB. -->
+        <mark_cache_size>1073741824</mark_cache_size>
+        <!-- Read by the cluster's Prometheus (hasadna-k8s apps/monitoring). -->
+        <prometheus>
+            <endpoint>/metrics</endpoint>
+            <port>9363</port>
+            <metrics>true</metrics>
+            <events>true</events>
+            <asynchronous_metrics>true</asynchronous_metrics>
+        </prometheus>
+    </clickhouse>
+  EOF
+
+  # Two users, both reachable only from the internal network. The API's is
+  # read-only (readonly=2 lets it set per-query limits, as the API does); the
+  # other runs the migrations and the ingest jobs. `default` is removed.
+  stride_lite_clickhouse_users = <<-EOF
+    <clickhouse>
+        <profiles>
+            <api><readonly>2</readonly></api>
+        </profiles>
+        <users>
+            <default remove="remove"/>
+            <api>
+                <password_sha256_hex>${sha256(random_password.stride_lite_clickhouse["api"].result)}</password_sha256_hex>
+                <networks><ip>${local.stride_lite_lan_cidr}</ip></networks>
+                <profile>api</profile>
+                <quota>default</quota>
+                <grants><query>GRANT SELECT ON stride.*</query></grants>
+            </api>
+            <stride>
+                <password_sha256_hex>${sha256(random_password.stride_lite_clickhouse["stride"].result)}</password_sha256_hex>
+                <networks><ip>127.0.0.1</ip><ip>${local.stride_lite_lan_cidr}</ip></networks>
+                <profile>default</profile>
+                <quota>default</quota>
+                <grants><query>GRANT ALL ON *.*</query></grants>
+            </stride>
+        </users>
+    </clickhouse>
+  EOF
+
+  stride_lite_provision = <<-EOF
+    set -euo pipefail
+    export DEBIAN_FRONTEND=noninteractive
+
+    # The data disk, formatted once: it is the database, and reformatting it is
+    # the one destructive step here.
+    DEV=${local.stride_lite_data_device}
+    blkid "$DEV" >/dev/null 2>&1 || mkfs.ext4 -L clickhouse "$DEV"
+    mkdir -p /var/lib/clickhouse
+    grep -q '^LABEL=clickhouse ' /etc/fstab || echo 'LABEL=clickhouse /var/lib/clickhouse ext4 defaults,noatime 0 2' >> /etc/fstab
+    mount -a
+
+    apt-get update
+    apt-get install -y apt-transport-https ca-certificates curl gnupg ufw prometheus-node-exporter
+    curl -fsSL https://packages.clickhouse.com/rpm/lts/repodata/repomd.xml.key | gpg --dearmor --yes -o /usr/share/keyrings/clickhouse-keyring.gpg
+    echo "deb [signed-by=/usr/share/keyrings/clickhouse-keyring.gpg] https://packages.clickhouse.com/deb stable main" > /etc/apt/sources.list.d/clickhouse.list
+    apt-get update
+    V=${local.stride_lite_clickhouse_version}
+    apt-mark unhold clickhouse-server clickhouse-client clickhouse-common-static 2>/dev/null || true
+    apt-get install -y --allow-downgrades clickhouse-common-static=$V clickhouse-server=$V clickhouse-client=$V
+    apt-mark hold clickhouse-server clickhouse-client clickhouse-common-static
+    chown -R clickhouse:clickhouse /var/lib/clickhouse
+
+    echo '${base64encode(local.stride_lite_clickhouse_config)}' | base64 -d > /etc/clickhouse-server/config.d/stride-lite.xml
+    echo '${base64encode(local.stride_lite_clickhouse_users)}' | base64 -d > /etc/clickhouse-server/users.d/stride-lite.xml
+    chown clickhouse:clickhouse /etc/clickhouse-server/config.d/stride-lite.xml /etc/clickhouse-server/users.d/stride-lite.xml
+    chmod 0640 /etc/clickhouse-server/users.d/stride-lite.xml
+    systemctl enable clickhouse-server
+    systemctl restart clickhouse-server
+
+    echo 'ARGS="--web.listen-address=${local.stride_lite_lan_ip}:9100"' > /etc/default/prometheus-node-exporter
+    systemctl restart prometheus-node-exporter
+
+    # SSH from the access point only; ClickHouse, its metrics and the node's
+    # metrics from the internal network only. Nothing is open to the internet.
+    ufw --force reset
+    ufw default allow outgoing
+    ufw default deny incoming
+    ufw default deny routed
+    ufw allow in from ${var.hasadna_ssh_access_point_public_ip} to any port 22 proto tcp
+    ufw allow in from ${local.stride_lite_lan_cidr} to ${local.stride_lite_lan_ip} port 8123,9000,9363,9100 proto tcp
+    ufw --force enable
+  EOF
+}
 
 resource "kamatera_server" "stride_lite" {
   name          = "hasadna-stride-lite"
@@ -15,13 +113,20 @@ resource "kamatera_server" "stride_lite" {
   cpu_type      = "B"
   cpu_cores     = 2
   ram_mb        = 8192
-  # The second disk is ClickHouse's data; the database is about 260 GB.
+  # The second disk is ClickHouse's data; the database is about 270 GB.
   disk_sizes_gb = [30, 400]
   billing_cycle = "monthly"
   image_id      = "ubuntu"
 
+  # wan for the way out: ClickHouse reads the SIRI and GTFS archives from S3
+  # itself. Its firewall admits nothing from it but SSH from the access point.
   network {
     name = "wan"
+  }
+
+  network {
+    name = "lan-82145-hasadna"
+    ip   = local.stride_lite_lan_ip
   }
 
   lifecycle {
@@ -29,13 +134,10 @@ resource "kamatera_server" "stride_lite" {
   }
 }
 
-resource "cloudflare_dns_record" "stride_lite" {
-  zone_id = var.cloudflare_zone_hasadna_org_il.zone_id
-  name    = "open-bus-api.${var.cloudflare_zone_hasadna_org_il.name}"
-  content = kamatera_server.stride_lite.public_ips[0]
-  type    = "A"
-  proxied = true
-  ttl     = 1
+resource "random_password" "stride_lite_clickhouse" {
+  for_each = toset(["api", "stride"])
+  length   = 32
+  special  = false
 }
 
 resource "null_resource" "stride_lite_ssh_access_point" {
@@ -63,16 +165,26 @@ if ! cat .ssh/known_hosts | grep "^# stride-lite"; then
   echo "# stride-lite" >> .ssh/known_hosts &&\
   ssh-keyscan -H ${kamatera_server.stride_lite.public_ips[0]} >> .ssh/known_hosts
 fi &&\
-scp .ssh/authorized_keys stride-lite:.ssh/authorized_keys &&\
-ssh stride-lite "
-ufw --force reset &&\
-ufw default allow outgoing &&\
-ufw default deny incoming &&\
-ufw allow in from ${var.hasadna_ssh_access_point_public_ip} to any port 22 &&\
-ufw allow in to any port 80 &&\
-ufw --force enable
-"
+scp .ssh/authorized_keys stride-lite:.ssh/authorized_keys
 EOF
+    ]
+  }
+}
+
+# Runs again whenever the script, the version or a password changes.
+resource "null_resource" "stride_lite_clickhouse" {
+  depends_on = [null_resource.stride_lite_ssh_access_point]
+  triggers = {
+    provision = sha256(local.stride_lite_provision)
+  }
+  provisioner "remote-exec" {
+    connection {
+      host        = var.hasadna_ssh_access_point_public_ip
+      private_key = var.ssh_private_key
+      port        = var.hasadna_ssh_access_point_ssh_port
+    }
+    inline = [
+      "echo '${base64encode(local.stride_lite_provision)}' | base64 -d | ssh stride-lite bash",
     ]
   }
 }
@@ -106,6 +218,7 @@ resource "aws_s3_bucket_policy" "clickhouse_backup" {
   })
 }
 
+# What the ingest jobs write the backup with.
 resource "aws_iam_user" "clickhouse_backup" {
   name = "openbus-clickhouse-backup"
 }
@@ -119,34 +232,44 @@ resource "aws_iam_user_policy" "clickhouse_backup" {
   user = aws_iam_user.clickhouse_backup.name
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [
-      {
-        Effect = "Allow"
-        Action = ["s3:ListBucket", "s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:AbortMultipartUpload"]
-        Resource = [
-          aws_s3_bucket.clickhouse_backup.arn,
-          "${aws_s3_bucket.clickhouse_backup.arn}/*",
-        ]
-      },
-      {
-        # The first load restores from the bucket stride-lite started in, in another
-        # account. It is public, but a signed request across accounts also needs this
-        # side's allow. Remove once the backup above has been published.
-        Effect   = "Allow"
-        Action   = ["s3:ListBucket", "s3:GetObject"]
-        Resource = ["arn:aws:s3:::stride-lite-backup-621816331709", "arn:aws:s3:::stride-lite-backup-621816331709/*"]
-      },
-    ]
+    Statement = [{
+      Effect = "Allow"
+      Action = ["s3:ListBucket", "s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:AbortMultipartUpload"]
+      Resource = [
+        aws_s3_bucket.clickhouse_backup.arn,
+        "${aws_s3_bucket.clickhouse_backup.arn}/*",
+      ]
+    }]
   })
 }
 
+# Read by hasadna-k8s apps/openbus as ~vault:Projects/OBus/stride-lite:<key>~.
 resource "vault_kv_secret_v2" "stride_lite" {
   mount = "/kv"
   name  = "Projects/OBus/stride-lite"
   data_json = jsonencode({
-    server_ip             = kamatera_server.stride_lite.public_ips[0]
-    aws_access_key_id     = aws_iam_access_key.clickhouse_backup.id
-    aws_secret_access_key = aws_iam_access_key.clickhouse_backup.secret
-    backup_bucket         = aws_s3_bucket.clickhouse_backup.bucket
+    clickhouse_api_password    = random_password.stride_lite_clickhouse["api"].result
+    clickhouse_stride_password = random_password.stride_lite_clickhouse["stride"].result
+    aws_access_key_id          = aws_iam_access_key.clickhouse_backup.id
+    aws_secret_access_key      = aws_iam_access_key.clickhouse_backup.secret
+    backup_bucket              = aws_s3_bucket.clickhouse_backup.bucket
   })
+}
+
+resource "statuscake_uptime_check" "stride_lite" {
+  name           = "stride-lite-api"
+  check_interval = 60 * 5
+  confirmation   = 3
+  trigger_rate   = 5
+  http_check {
+    status_codes     = [204, 205, 206, 303, 400, 401, 403, 404, 405, 406, 408, 410, 413, 444, 429, 494, 495, 496, 499, 500, 501, 502, 503, 504, 505, 506, 507, 508, 509, 510, 511, 521, 522, 523, 524, 520, 598, 599]
+    validate_ssl     = true
+    follow_redirects = true
+    timeout          = 40
+    user_agent       = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36 (hasadna-iac apps-sites statuscake)"
+  }
+  monitored_resource {
+    address = "https://open-bus-api.${var.cloudflare_zone_hasadna_org_il.name}/healthz"
+  }
+  contact_groups = ["35660"] # DevOps contact group
 }
