@@ -232,14 +232,24 @@ resource "aws_iam_user_policy" "clickhouse_backup" {
   user = aws_iam_user.clickhouse_backup.name
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{
-      Effect = "Allow"
-      Action = ["s3:ListBucket", "s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:AbortMultipartUpload"]
-      Resource = [
-        aws_s3_bucket.clickhouse_backup.arn,
-        "${aws_s3_bucket.clickhouse_backup.arn}/*",
-      ]
-    }]
+    Statement = [
+      {
+        Effect = "Allow"
+        Action = ["s3:ListBucket", "s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:AbortMultipartUpload"]
+        Resource = [
+          aws_s3_bucket.clickhouse_backup.arn,
+          "${aws_s3_bucket.clickhouse_backup.arn}/*",
+        ]
+      },
+      {
+        # The first load restores from the public backup stride-lite already has,
+        # in another account; a signed request across accounts also needs this
+        # side's allow. Remove once the backup above has been published.
+        Effect   = "Allow"
+        Action   = ["s3:ListBucket", "s3:GetObject"]
+        Resource = ["arn:aws:s3:::stride-lite-backup-621816331709", "arn:aws:s3:::stride-lite-backup-621816331709/*"]
+      },
+    ]
   })
 }
 
